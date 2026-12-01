@@ -70,6 +70,7 @@ type PrivateBareMetalInstancesServer struct {
 	templatesDao            *dao.GenericDAO[*privatev1.BareMetalInstanceTemplate]
 	instanceTypesDao        *dao.GenericDAO[*privatev1.BareMetalInstanceType]
 	placementTargetsDao     *dao.GenericDAO[*privatev1.BareMetalPlacementTarget]
+	realizationsDao         *dao.GenericDAO[*privatev1.NetworkRealization]
 	subnetsDao              *dao.GenericDAO[*privatev1.Subnet]
 	virtualNetworksDao      *dao.GenericDAO[*privatev1.VirtualNetwork]
 	networkClassesDao       *dao.GenericDAO[*privatev1.NetworkClass]
@@ -156,6 +157,10 @@ func (b *PrivateBareMetalInstancesServerBuilder) Build() (result *PrivateBareMet
 		return
 	}
 	placementTargetsDao, err := dao.NewGenericDAO[*privatev1.BareMetalPlacementTarget]().SetLogger(b.logger).SetTenancyLogic(b.tenancyLogic).SetMetricsRegisterer(b.metricsRegisterer).Build()
+	if err != nil {
+		return
+	}
+	realizationsDao, err := dao.NewGenericDAO[*privatev1.NetworkRealization]().SetLogger(b.logger).SetTenancyLogic(b.tenancyLogic).SetMetricsRegisterer(b.metricsRegisterer).Build()
 	if err != nil {
 		return
 	}
@@ -261,6 +266,7 @@ func (b *PrivateBareMetalInstancesServerBuilder) Build() (result *PrivateBareMet
 		templatesDao:            templatesDao,
 		instanceTypesDao:        instanceTypesDao,
 		placementTargetsDao:     placementTargetsDao,
+		realizationsDao:         realizationsDao,
 		subnetsDao:              subnetsDao,
 		virtualNetworksDao:      virtualNetworksDao,
 		networkClassesDao:       networkClassesDao,
@@ -451,35 +457,28 @@ func (s *PrivateBareMetalInstancesServer) pinNicoPlacementTarget(ctx context.Con
 	if err != nil {
 		return ConvertDAOErrorToGRPC(err, "list", "bare metal placement targets")
 	}
-	if result.GetTotal() > int32(len(result.GetItems())) {
+	if int(result.GetTotal()) > len(result.GetItems()) {
 		return grpcstatus.Error(grpccodes.FailedPrecondition, "too many placement targets to select safely")
 	}
-	var selected *privatev1.BareMetalPlacementTarget
-	var providerType string
-	for _, target := range result.GetItems() {
-		if target.GetMetadata().GetDeletionTimestamp() != nil || target.GetMetadata().GetTenant() != candidate.GetMetadata().GetTenant() ||
-			target.GetSpec().GetOsacTenantId() != candidate.GetMetadata().GetTenant() ||
-			target.GetSpec().GetSiteId() == "" || target.GetSpec().GetNetworkConfigRef() == "" ||
-			!target.GetStatus().GetReady() || target.GetStatus().GetValidatedFingerprint() == "" || target.GetStatus().GetValidatedAt() == nil {
-			continue
-		}
-		block, parseErr := netip.ParsePrefix(target.GetStatus().GetObservedIpBlockCidr())
-		if parseErr != nil || !block.Addr().Is4() || block.Masked() != block || !block.Contains(requested.Addr()) || requested.Bits() < block.Bits() {
-			continue
-		}
-		for _, mapping := range target.GetSpec().GetInstanceTypeMappings() {
-			if mapping.GetOsacInstanceTypeId() != typeID {
-				continue
-			}
-			if selected != nil {
-				return grpcstatus.Error(grpccodes.FailedPrecondition, "more than one compatible bare metal capacity mapping")
-			}
-			selected = target
-			providerType = mapping.GetNicoInstanceTypeId()
-		}
+	selected, providerType, err := selectNicoPlacementTarget(result.GetItems(), candidate.GetMetadata().GetTenant(), typeID, requested)
+	if err != nil {
+		return err
 	}
-	if selected == nil {
-		return grpcstatus.Error(grpccodes.FailedPrecondition, "this Subnet cannot be used with the selected bare metal hardware")
+	// NICo reserves each range of the tenant IP Block once, while OSAC allows the
+	// same CIDR in different VirtualNetworks. Reject a Subnet that overlaps a
+	// Prefix already realized for another Subnet of the tenant in the same block,
+	// instead of failing later in the NICo create job. NICo stays authoritative
+	// for races and for other tenants, whose records are not visible here.
+	realizations, err := s.realizationsDao.List().SetFilter(filter).SetLimit(1000).Do(ctx)
+	if err != nil {
+		return ConvertDAOErrorToGRPC(err, "list", "network realizations")
+	}
+	if int(realizations.GetTotal()) > len(realizations.GetItems()) {
+		return grpcstatus.Error(grpccodes.FailedPrecondition, "too many network realizations to check safely")
+	}
+	if nicoPrefixOverlaps(realizations.GetItems(), subnet.GetId(), selected, requested) {
+		return grpcstatus.Error(grpccodes.FailedPrecondition,
+			"this Subnet overlaps another Subnet of this tenant that is already used by bare metal on the same network")
 	}
 	if candidate.GetStatus() == nil {
 		candidate.SetStatus(&privatev1.BareMetalInstanceStatus{})
@@ -491,6 +490,81 @@ func (s *PrivateBareMetalInstancesServer) pinNicoPlacementTarget(ctx context.Con
 	candidate.GetStatus().SetPlacementNetworkConfigRef(selected.GetSpec().GetNetworkConfigRef())
 	candidate.GetStatus().SetPlacementProviderConfigRef(selected.GetSpec().GetProviderConfigRef())
 	return nil
+}
+
+// selectNicoPlacementTarget returns the one Ready placement target of the tenant
+// that maps the OSAC instance type and whose observed IP Block contains the
+// Subnet, with the mapped NICo instance type. The error tells apart hardware
+// that is not offered to the tenant, capacity that is not Ready (temporary),
+// and a Subnet outside every Ready block.
+func selectNicoPlacementTarget(targets []*privatev1.BareMetalPlacementTarget, tenant string, typeID string,
+	requested netip.Prefix) (*privatev1.BareMetalPlacementTarget, string, error) {
+	var selected *privatev1.BareMetalPlacementTarget
+	var providerType string
+	offered, ready := false, false
+	for _, target := range targets {
+		if target.GetMetadata().GetDeletionTimestamp() != nil || target.GetMetadata().GetTenant() != tenant ||
+			target.GetSpec().GetOsacTenantId() != tenant {
+			continue
+		}
+		var mapped string
+		mappings := 0
+		for _, mapping := range target.GetSpec().GetInstanceTypeMappings() {
+			if mapping.GetOsacInstanceTypeId() == typeID {
+				mapped = mapping.GetNicoInstanceTypeId()
+				mappings++
+			}
+		}
+		if mappings == 0 {
+			continue
+		}
+		offered = true
+		if target.GetSpec().GetSiteId() == "" || target.GetSpec().GetNetworkConfigRef() == "" ||
+			!target.GetStatus().GetReady() || target.GetStatus().GetValidatedFingerprint() == "" || target.GetStatus().GetValidatedAt() == nil {
+			continue
+		}
+		ready = true
+		block, parseErr := netip.ParsePrefix(target.GetStatus().GetObservedIpBlockCidr())
+		if parseErr != nil || !block.Addr().Is4() || block.Masked() != block || !block.Contains(requested.Addr()) || requested.Bits() < block.Bits() {
+			continue
+		}
+		if selected != nil || mappings > 1 {
+			return nil, "", grpcstatus.Error(grpccodes.FailedPrecondition, "more than one compatible bare metal capacity mapping")
+		}
+		selected = target
+		providerType = mapped
+	}
+	switch {
+	case selected != nil:
+		return selected, providerType, nil
+	case !offered:
+		return nil, "", grpcstatus.Error(grpccodes.FailedPrecondition, "the selected bare metal hardware is not offered to this tenant")
+	case !ready:
+		return nil, "", grpcstatus.Error(grpccodes.Unavailable, "bare metal capacity for the selected hardware is temporarily unavailable")
+	default:
+		return nil, "", grpcstatus.Error(grpccodes.FailedPrecondition, "this Subnet cannot be used with the selected bare metal hardware")
+	}
+}
+
+// nicoPrefixOverlaps reports whether a Prefix realization of another Subnet, in
+// the target's site and network configuration and not deleted, overlaps the
+// requested Subnet CIDR. A realization of the same Subnet is reused, not a conflict.
+func nicoPrefixOverlaps(realizations []*privatev1.NetworkRealization, subnetID string,
+	target *privatev1.BareMetalPlacementTarget, requested netip.Prefix) bool {
+	for _, realization := range realizations {
+		spec := realization.GetSpec()
+		if spec.GetOsacSubnetId() == "" || spec.GetOsacSubnetId() == subnetID ||
+			spec.GetSiteId() != target.GetSpec().GetSiteId() || spec.GetNetworkConfigRef() != target.GetSpec().GetNetworkConfigRef() ||
+			realization.GetMetadata().GetDeletionTimestamp() != nil ||
+			realization.GetStatus().GetState() == privatev1.NetworkRealizationState_NETWORK_REALIZATION_STATE_DELETED {
+			continue
+		}
+		existing, err := netip.ParsePrefix(spec.GetRequestedCidr())
+		if err == nil && existing.Overlaps(requested) {
+			return true
+		}
+	}
+	return false
 }
 
 // resolveCreationSource accepts exactly one provisioning source: spec.catalog_item or
