@@ -164,7 +164,12 @@ spec:
                 properties:
                   ipBlockId:
                     type: string
+                  l3Vni:
+                    format: int32
+                    type: integer
                   observedCidr:
+                    type: string
+                  routeTarget:
                     type: string
                   siteId:
                     type: string

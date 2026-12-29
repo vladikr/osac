@@ -130,9 +130,12 @@ def test_flat_create_uses_auto_network_and_selects_the_bound_address():
     [("ETHERNET_VIRTUALIZER", "subnetId", "subnet-id"),
      ("FNN", "vpcPrefixId", "prefix-id")],
 )
-def test_dpu_modes_keep_an_explicit_physical_interface(mode, network_key, network_id):
+def test_dpu_modes_send_only_the_network_id_and_physical_flag(mode, network_key, network_id):
     client = FakeClient(params(mode), interfaces=[{
         network_key: network_id,
+        # NICo can return device metadata even though OSAC never selects a DPU.
+        "device": "provider-selected",
+        "deviceInstance": 0,
         "ipAddresses": ["198.51.100.20"],
     }])
 
@@ -141,6 +144,8 @@ def test_dpu_modes_keep_an_explicit_physical_interface(mode, network_key, networ
     assert result["ip_address"] == "198.51.100.20"
     assert client.posts[0]["interfaces"] == [{"isPhysical": True, network_key: network_id}]
     assert "autoNetwork" not in client.posts[0]
+    assert "device" not in client.posts[0]
+    assert "deviceInstance" not in client.posts[0]
 
 
 @pytest.mark.parametrize(

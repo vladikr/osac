@@ -177,13 +177,21 @@ func (p *AAPProvider) FindJobByLaunchID(
 func (p *AAPProvider) GetProvisionStatusWithExtraVars(ctx context.Context, resource client.Object, jobID string) (ProvisionStatusWithExtraVars, error) {
 	job, err := p.client.GetJob(ctx, jobID)
 	if err != nil {
+		var notFoundErr *aap.NotFoundError
+		if errors.As(err, &notFoundErr) {
+			return ProvisionStatusWithExtraVars{
+				ProvisionStatus: ProvisionStatus{
+					JobID:        jobID,
+					State:        v1alpha1.JobStateFailed,
+					Message:      "AAP job was removed",
+					ErrorDetails: notFoundErr.Error(),
+				},
+			}, nil
+		}
 		return ProvisionStatusWithExtraVars{}, fmt.Errorf("failed to get job: %w", err)
 	}
 
 	status := ProvisionStatusWithExtraVars{ProvisionStatus: provisionStatusFromAAPJob(ctx, jobID, job)}
-	if status.State != v1alpha1.JobStateSucceeded {
-		return status, nil
-	}
 	if strings.TrimSpace(job.ExtraVars) != "" {
 		if err := json.Unmarshal([]byte(job.ExtraVars), &status.InputExtraVars); err != nil {
 			// Avoid including the input or decoder error in the returned message. AAP inputs can
@@ -476,6 +484,15 @@ func (p *AAPProvider) Name() string {
 func (p *AAPProvider) getJobStatus(ctx context.Context, jobID string) (ProvisionStatus, error) {
 	job, err := p.client.GetJob(ctx, jobID)
 	if err != nil {
+		var notFoundErr *aap.NotFoundError
+		if errors.As(err, &notFoundErr) {
+			return ProvisionStatus{
+				JobID:        jobID,
+				State:        v1alpha1.JobStateFailed,
+				Message:      "AAP job was removed",
+				ErrorDetails: notFoundErr.Error(),
+			}, nil
+		}
 		return ProvisionStatus{}, fmt.Errorf("failed to get job: %w", err)
 	}
 
@@ -496,13 +513,23 @@ func provisionStatusFromAAPJob(ctx context.Context, jobID string, job *aap.Job) 
 		}
 	}
 
-	// Populate error details if job failed
-	if status.State == v1alpha1.JobStateFailed && job.ResultTraceback != "" {
-		status.ErrorDetails = job.ResultTraceback
+	// Populate error details if job failed. A playbook can publish the reason
+	// it failed as the failure_reason artifact; otherwise AAP only reports a
+	// traceback for its own errors, not for a failed task.
+	if status.State == v1alpha1.JobStateFailed {
+		if reason, ok := status.Outputs[FailureReasonOutput].(string); ok && strings.TrimSpace(reason) != "" {
+			status.ErrorDetails = strings.TrimSpace(reason)
+		} else if job.ResultTraceback != "" {
+			status.ErrorDetails = job.ResultTraceback
+		}
 	}
 
 	return status
 }
+
+// FailureReasonOutput is the AAP artifact a failed job sets to explain why it
+// failed. It must not contain secrets: it is copied to the resource status.
+const FailureReasonOutput = "failure_reason"
 
 // mapAAPStatusToJobState converts AAP job status to JobState.
 func mapAAPStatusToJobState(aapStatus string) v1alpha1.JobState {

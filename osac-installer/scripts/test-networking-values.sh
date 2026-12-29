@@ -256,6 +256,46 @@ render_success \
   --set-string service.externalHostname=fulfillment-api.test.example.com \
   --set-string service.internalHostname=fulfillment-internal-api.test.example.com
 
+# The E2E profile composes one NetworkClass from the fabric manager, FNN
+# member, and Kubernetes manager. Each participant must also be registered.
+render_success \
+  netris-cudn-fnn \
+  'fnn_member\":\"nico' \
+  --values "${SCRIPT_DIR}/../values/cudn-evpn-netris-test/instance.yaml" \
+  --set-string service.externalHostname=fulfillment-api.test.example.com \
+  --set-string service.internalHostname=fulfillment-internal-api.test.example.com
+
+render_failure_with_message \
+  netris-cudn-without-nico \
+  'global.networking.k8sManager=cudn_evpn requires fabricManager=netris and fnnMember=nico' \
+  --set global.networking.fabricManager=netris \
+  --set global.networking.k8sManager=cudn_evpn \
+  --set-string global.networking.netris.controllerUrl=https://netris.example.com \
+  --set-string global.networking.netris.credentials.username=test-user \
+  --set global.networking.netris.credentials.externalSecret=true \
+  --set-string global.networking.netris.siteId=1 \
+  --set-string global.networking.netris.tenantId=1 \
+  --set-string global.networking.netris.tenantName=test
+
+render_failure_with_message \
+  agentless-net-cudn \
+  'global.networking.fnnMember=nico requires fabricManager=netris and k8sManager=cudn_evpn' \
+  --set global.networking.fabricManager=agentless_net \
+  --set global.networking.k8sManager=cudn_evpn \
+  --set global.networking.fnnMember=nico
+
+render_failure \
+  nico-without-cudn \
+  --set global.networking.fabricManager=netris \
+  --set global.networking.k8sManager=k8s_only \
+  --set global.networking.fnnMember=nico \
+  --set-string global.networking.netris.controllerUrl=https://netris.example.com \
+  --set-string global.networking.netris.credentials.username=test-user \
+  --set global.networking.netris.credentials.externalSecret=true \
+  --set-string global.networking.netris.siteId=1 \
+  --set-string global.networking.netris.tenantId=1 \
+  --set-string global.networking.netris.tenantName=test
+
 render_success \
   netris-full-ci-validate-certs \
   'NETRIS_VALIDATE_CERTS: "false"' \
@@ -502,6 +542,21 @@ render_failure \
   --set-string global.networking.netris.siteId=1 \
   --set-string global.networking.netris.tenantId=1 \
   --set-string global.networking.netris.tenantName=test
+
+render_failure \
+  netris-with-k8s-only-expert \
+  --set global.networking.fabricManager=netris \
+  --set global.networking.k8sManager=k8s_only \
+  --set-string global.networking.netris.controllerUrl=https://netris.example.com \
+  --set-string global.networking.netris.credentials.username=test-user \
+  --set-string global.networking.netris.credentials.password="${TEST_NETRIS_PASSWORD}" \
+  --set-string global.networking.netris.siteId=1 \
+  --set-string global.networking.netris.tenantId=1 \
+  --set-string global.networking.netris.tenantName=test \
+  --set global.expertOverrides.networkClass=true \
+  --set networkClass.enabled=true \
+  --set-string networkClass.title=Custom\ network \
+  --set-string networkClass.fabricManager=netris
 
 render_failure \
   vlan-not-implemented \

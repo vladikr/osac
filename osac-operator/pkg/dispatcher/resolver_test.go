@@ -69,6 +69,20 @@ func newK8sManagerConfigMap(name, managerName, capabilities string) *corev1.Conf
 	}
 }
 
+func newFNNManagerConfigMap(name, managerName, capabilities string) *corev1.ConfigMap {
+	return &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: "osac",
+			Labels:    map[string]string{networkmanager.LabelFNNMember: "true"},
+		},
+		Data: map[string]string{
+			"name":         managerName,
+			"capabilities": capabilities,
+		},
+	}
+}
+
 var _ = Describe("Resolver", func() {
 	var (
 		ctx    context.Context

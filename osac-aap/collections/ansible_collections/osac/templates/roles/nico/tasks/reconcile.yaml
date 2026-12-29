@@ -9,7 +9,14 @@
 
 - name: Identify the provider scope used for retries and cleanup
   ansible.builtin.set_fact:
-    nico_scope: "{{ [lookup('env', 'NICO_BMAAS_API_URL'), lookup('env', 'NICO_BMAAS_TENANT_ORG'), lookup('env', 'NICO_BMAAS_TENANT_ID'), lookup('env', 'NICO_BMAAS_SITE_ID'), lookup('env', 'NICO_BMAAS_IP_BLOCK_ID')] | join('|') }}"
+    nico_scope: "{{ [lookup('env', 'NICO_BMAAS_API_URL'), lookup('env', 'NICO_BMAAS_TENANT_ORG'), lookup('env', 'NICO_BMAAS_TENANT_ID'), lookup('env', 'NICO_BMAAS_SITE_ID')] | join('|') }}"
+    nico_saved_scope: >-
+      {{ (nico_live.resources[0].metadata.annotations | default({})).get('osac.openshift.io/nico-provider-scope', '') }}
+
+- name: Identify whether the saved provider scope is legacy
+  ansible.builtin.set_fact:
+    nico_legacy_scope: >-
+      {{ nico_scope != nico_saved_scope and nico_scope == ((nico_saved_scope.split('|'))[:4] | join('|')) }}
 
 - name: Check resource identity and existing scope
   ansible.builtin.assert:
@@ -20,7 +27,7 @@
         nico_state == 'present' or not nico_live.resources[0].status.nico | default({}) or
         'osac.openshift.io/nico-provider-scope' in nico_live.resources[0].metadata.annotations
       - nico_state == 'absent' or not nico_live.resources[0].metadata.deletionTimestamp | default('')
-      - nico_live.resources[0].metadata.annotations.get('osac.openshift.io/nico-provider-scope', nico_scope) == nico_scope
+      - nico_saved_scope == '' or nico_saved_scope == nico_scope or nico_legacy_scope
       - nico_live.resources[0].metadata.annotations['osac.openshift.io/tenant'] == lookup('env', 'NICO_BMAAS_OSAC_TENANT_ID')
       - "'' not in nico_scope.split('|')"
     fail_msg: The NICo resource identity or configured provider scope changed
@@ -36,13 +43,75 @@
       - {op: add, path: /metadata/annotations/osac.openshift.io~1nico-provider-scope, value: "{{ nico_scope }}"}
   when:
     - nico_state == 'present'
-    - "'osac.openshift.io/nico-provider-scope' not in nico_live.resources[0].metadata.annotations"
+    - nico_saved_scope == '' or nico_legacy_scope
+
+# NICo VirtualNetworks must not overlap: they all share the tenant IP Block
+# of the supernet. The module keeps the oldest one.
+- name: Read the VirtualNetworks of this OSAC installation
+  kubernetes.core.k8s_info:
+    api_version: osac.openshift.io/v1alpha1
+    kind: VirtualNetwork
+    namespace: "{{ nico_resource.metadata.namespace }}"
+  register: nico_peers
+  when:
+    - nico_kind == 'VirtualNetwork'
+    - nico_state == 'present'
+
+# A Subnet cuts its NICo VPC Prefix from the IP Block of its VirtualNetwork.
+- name: Read the parent VirtualNetwork of a Subnet
+  kubernetes.core.k8s_info:
+    api_version: osac.openshift.io/v1alpha1
+    kind: VirtualNetwork
+    namespace: "{{ nico_resource.metadata.namespace }}"
+    label_selectors:
+      - "osac.openshift.io/virtualnetwork-uuid={{ nico_live.resources[0].spec.virtualNetwork }}"
+  register: nico_parent
+  when: nico_kind == 'Subnet'
+
+# Every Subnet in a VirtualNetwork must reserve a disjoint CIDR, even when a
+# resource was created directly in Kubernetes rather than through the API.
+- name: Read sibling Subnets for overlap validation
+  kubernetes.core.k8s_info:
+    api_version: osac.openshift.io/v1alpha1
+    kind: Subnet
+    namespace: "{{ nico_resource.metadata.namespace }}"
+  register: nico_peer_subnets
+  when:
+    - nico_kind == 'Subnet'
+
+- name: Check the parent VirtualNetwork owner and NICo IP Block
+  ansible.builtin.assert:
+    that:
+      - nico_parent.resources | length == 1
+      - nico_parent.resources[0].metadata.annotations['osac.openshift.io/tenant'] == lookup('env', 'NICO_BMAAS_OSAC_TENANT_ID')
+      - nico_parent.resources[0].spec.ipv4Cidr | default('') | length > 0
+      - nico_parent.resources[0].status.l3Vni | default(0) | int >= 1
+      - >-
+        nico_parent.resources[0].status.routeTarget | default('')
+        == '0:' ~ (nico_parent.resources[0].status.l3Vni | default(0) | int)
+    fail_msg: The parent VirtualNetwork is missing, owned by another tenant, or has no shared L3 VNI and route-target
+  when:
+    - nico_kind == 'Subnet'
+    - nico_state == 'present'
 
 - name: Ensure the provider object reaches its requested state
   nico.steps.fnn_network:
     resource: "{{ nico_live.resources[0] }}"
     kind: "{{ nico_kind }}"
     state: "{{ nico_state }}"
+    parent_network: >-
+      {{ dict(observedCidr=nico_parent.resources[0].spec.ipv4Cidr,
+              l3Vni=(nico_parent.resources[0].status.l3Vni | default(0) | int),
+              routeTarget=nico_parent.resources[0].status.routeTarget | default(''))
+              | combine(dict(netrisOwned=(
+                  nico_parent.resources[0].metadata.annotations.get('osac.openshift.io/implementation-strategy', '')
+                  == 'netris')))
+         if nico_parent.resources | default([]) | length == 1 else {} }}
+    peer_networks: "{{ nico_peers.resources | default([]) }}"
+    peer_subnets: >-
+      {{ nico_peer_subnets.resources | default([])
+         | selectattr('spec.virtualNetwork', 'equalto', nico_live.resources[0].spec.virtualNetwork)
+         | list }}
   register: nico_result
   when: nico_state == 'present' or 'osac.openshift.io/nico-provider-scope' in nico_live.resources[0].metadata.annotations
 
@@ -55,5 +124,7 @@
       vpc_prefix_id: "{{ nico_result.network.vpcPrefixId | default('') }}"
       ip_block_id: "{{ nico_result.network.ipBlockId | default('') }}"
       observed_cidr: "{{ nico_result.network.observedCidr | default('') }}"
+      l3_vni: "{{ nico_result.network.l3Vni | default(0) | int }}"
+      nico_route_target: "{{ nico_result.network.routeTarget | default('') }}"
     per_host: false
   when: nico_state == 'present'

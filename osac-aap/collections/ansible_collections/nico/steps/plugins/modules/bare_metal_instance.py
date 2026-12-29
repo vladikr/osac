@@ -15,7 +15,8 @@ from ipaddress import IPv4Address, ip_address, ip_network
 from urllib.parse import quote
 
 from ansible_collections.nico.steps.plugins.module_utils.fnn import (
-    _stable_vpc_id, NicoClient, NicoError, NicoHTTPError, ensure_fnn_network, get_or_none,
+    _stable_vpc_id, NicoClient, NicoError, NicoHTTPError, get_or_none,
+    NicoTransientError,
 )
 import yaml
 from ansible.module_utils.basic import AnsibleModule
@@ -89,10 +90,6 @@ options:
     description: Attach to the VPC and exact prefix provisioned by the OSAC fabric manager.
     type: bool
     default: false
-  fnn_auto_create:
-    type: bool
-    default: false
-    description: Create or reuse an OSAC-owned FNN VPC and exact Prefix before Instance creation.
   osac_tenant_id:
     type: str
   osac_virtual_network_id:
@@ -104,8 +101,7 @@ options:
   site_id:
     type: str
   ip_block_id:
-    type: str
-  routing_profile:
+    description: Tenant IP Block of the parent OSAC VirtualNetwork, for a fabric-managed network.
     type: str
   network_virtualization_type:
     choices: [ETHERNET_VIRTUALIZER, FNN, FLAT]
@@ -183,7 +179,13 @@ def assert_owned(instance, params, machine_id=None):
 def wait_for_instance(client, instance_id, timeout, interval, progress=None):
     deadline = time.monotonic() + timeout
     while True:
-        instance = get_or_none(client, "tenant", instance_path(instance_id))
+        try:
+            instance = get_or_none(client, "tenant", instance_path(instance_id))
+        except NicoTransientError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(interval)
+            continue
         if instance is None:
             raise NicoError("Instance vanished while waiting for Ready")
         if progress is not None and instance.get("machineId"):
@@ -363,13 +365,6 @@ def ensure_present(client, progress=None):
         raise NicoError("operating_system_id is required")
     # Validate tenant input before any NICo call, including network creation.
     user_data = compose_user_data(params["user_data"], params["ssh_public_key"])
-    if params.get("fnn_auto_create") and params.get("fnn_managed"):
-        raise NicoError("incompatible FNN network ownership modes")
-    if params.get("fnn_auto_create"):
-        if params["network_virtualization_type"] != "FNN":
-            raise NicoError("automatic NICo network creation is supported only for FNN")
-        check_operating_system(client, params["operating_system_id"], params["site_id"])
-        params["vpc_id"], params["vpc_prefix_id"] = ensure_fnn_network(client)
     if params.get("fnn_managed"):
         if params["network_virtualization_type"] != "FNN":
             raise NicoError("fabric-managed FNN requires an existing VPC and Prefix")
@@ -431,10 +426,11 @@ def ensure_present(client, progress=None):
             body["machineId" if target_machine_id else "instanceTypeId"] = target_machine_id or params["instance_type_id"]
             if params["network_virtualization_type"] == "FLAT":
                 body["autoNetwork"] = True
+            elif params["network_virtualization_type"] == "FNN":
+                # One physical DPU per host. NICo resolves it from the allocated machine.
+                body["interfaces"] = [{"vpcPrefixId": params["vpc_prefix_id"], "isPhysical": True}]
             else:
-                interface = {"isPhysical": True}
-                interface["subnetId" if params["subnet_id"] else "vpcPrefixId"] = params["subnet_id"] or params["vpc_prefix_id"]
-                body["interfaces"] = [interface]
+                body["interfaces"] = [{"subnetId": params["subnet_id"], "isPhysical": True}]
             body["operatingSystemId"] = params["operating_system_id"]
             if user_data is not None:
                 body["userData"] = user_data
@@ -478,23 +474,76 @@ def ensure_present(client, progress=None):
 def ensure_absent(client):
     params = client.params
     instance_id, machine_id = params["instance_id"], params["machine_id"]
-    if not instance_id:
-        raise NicoError("saved Instance ID is required for safe delete")
-    instance = get_or_none(client, "tenant", instance_path(instance_id))
+    deadline = time.monotonic() + params["timeout"]
+    if instance_id:
+        while True:
+            try:
+                instance = get_or_none(client, "tenant", instance_path(instance_id))
+                break
+            except NicoTransientError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(params["poll_interval"])
+    else:
+        if not params["name"]:
+            raise NicoError("saved Instance ID or Instance name is required for safe delete")
+        while True:
+            try:
+                _, listed = client.request("tenant", "GET", "instance?name=" + quote(params["name"], safe=""))
+                break
+            except NicoTransientError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(params["poll_interval"])
+        matches = [item for item in listed
+                   if (item.get("labels") or {}).get("osacBmiUid") == params["bmi_uid"]]
+        if len(matches) > 1:
+            raise NicoError("multiple NICo Instances have this BMI UID label")
+        if matches:
+            instance = matches[0]
+            assert_owned(instance, params, machine_id)
+            instance_id = instance.get("id") or ""
+            machine_id = instance.get("machineId") or ""
+            if not instance_id:
+                raise NicoError("NICo Instance response has no ID")
+        else:
+            return {"changed": False, "instance_id": "", "machine_id": "", "status": "Released"}
     if instance is not None:
         assert_owned(instance, params, machine_id)
         if instance.get("status") not in ("Terminating", "Terminated"):
-            client.request("tenant", "DELETE", instance_path(instance_id))
+            while True:
+                try:
+                    client.request("tenant", "DELETE", instance_path(instance_id))
+                    break
+                except NicoTransientError:
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(params["poll_interval"])
+                except NicoHTTPError as error:
+                    if error.status != 404:
+                        raise
+                    break
     changed = instance is not None
-    deadline = time.monotonic() + params["timeout"]
     while True:
-        instance = get_or_none(client, "tenant", instance_path(instance_id))
+        try:
+            instance = get_or_none(client, "tenant", instance_path(instance_id))
+        except NicoTransientError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(params["poll_interval"])
+            continue
         if instance is None and not machine_id:
             # The create failed before NICo assigned a Machine, so the Instance
             # never held a tray and its absence completes the cleanup.
             return {"changed": changed, "instance_id": instance_id, "machine_id": "", "status": "Released"}
         if instance is None:
-            machine = get_or_none(client, "provider", machine_path(machine_id))
+            try:
+                machine = get_or_none(client, "provider", machine_path(machine_id))
+            except NicoTransientError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(params["poll_interval"])
+                continue
             if machine is None:
                 raise NicoError("saved Machine is absent from provider inventory")
             if machine.get("status") == "Ready" and machine.get("instanceId") is None:
@@ -523,13 +572,11 @@ def main():
         target_machine_id=dict(type="str", default=""),
         subnet_id=dict(type="str", default=""), vpc_prefix_id=dict(type="str", default=""),
         fnn_managed=dict(type="bool", default=False),
-        fnn_auto_create=dict(type="bool", default=False),
         osac_tenant_id=dict(type="str", default=""),
         osac_virtual_network_id=dict(type="str", default=""),
         osac_subnet_id=dict(type="str", default=""),
         osac_subnet_cidr=dict(type="str", default=""),
         site_id=dict(type="str", default=""), ip_block_id=dict(type="str", default=""),
-        routing_profile=dict(type="str", default=""),
         network_virtualization_type=dict(type="str", default="ETHERNET_VIRTUALIZER",
                                          choices=["ETHERNET_VIRTUALIZER", "FNN", "FLAT"]),
         flat_ipv4_cidr=dict(type="str", default=""),

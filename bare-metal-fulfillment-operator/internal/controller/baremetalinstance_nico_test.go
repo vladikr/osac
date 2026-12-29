@@ -2,6 +2,8 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -26,8 +28,15 @@ import (
 type nicoPilotProvider struct {
 	mockProvisioningProvider
 	launches              int
+	provisionStatusCalls  int
 	lastExtraVars         map[string]any
+	lastCreateAllowed     bool
+	lastLaunchID          string
+	recoverFound          bool
+	triggerError          error
 	outputs               map[string]any
+	recoveryState         opv1alpha1.JobState
+	recoveryOutputs       map[string]any
 	expectedCredentialIDs []int
 	// provisionState is the create job state; empty means Succeeded.
 	provisionState opv1alpha1.JobState
@@ -36,21 +45,55 @@ type nicoPilotProvider struct {
 }
 
 func (p *nicoPilotProvider) TriggerProvisionWithExtraVars(ctx context.Context, _ client.Object, vars map[string]any) (*provisioning.ProvisionResult, error) {
-	Expect(vars["nico_bmaas_create_allowed"]).To(BeTrue())
+	p.lastCreateAllowed, _ = vars["nico_bmaas_create_allowed"].(bool)
 	Expect(provisioning.AAPCredentialIDsFromContext(ctx)).To(Equal(p.expectedCredentialIDs))
 	p.lastExtraVars = vars
+	p.lastLaunchID = provisioning.AAPJobLaunchIDFromContext(ctx)
 	p.launches++
-	return &provisioning.ProvisionResult{JobID: "nico-create-1", InitialState: opv1alpha1.JobStatePending}, nil
+	if p.triggerError != nil {
+		err := p.triggerError
+		p.triggerError = nil
+		return nil, err
+	}
+	return &provisioning.ProvisionResult{
+		JobID:        fmt.Sprintf("nico-create-%d", p.launches),
+		InitialState: opv1alpha1.JobStatePending,
+	}, nil
+}
+
+func (p *nicoPilotProvider) FindJobByLaunchID(
+	_ context.Context, _ client.Object, _ opv1alpha1.JobType, launchID string,
+) (provisioning.ProvisionStatus, bool, error) {
+	Expect(launchID).To(Equal(p.lastLaunchID))
+	if !p.recoverFound {
+		return provisioning.ProvisionStatus{}, false, nil
+	}
+	return provisioning.ProvisionStatus{
+		JobID:     "recovered-nico-create",
+		State:     opv1alpha1.JobStatePending,
+		Message:   "Provisioning job triggered",
+		StartTime: time.Now().UTC(),
+	}, true, nil
 }
 
 func (p *nicoPilotProvider) GetProvisionStatusWithExtraVars(_ context.Context, _ client.Object, jobID string) (provisioning.ProvisionStatusWithExtraVars, error) {
-	state := p.provisionState
-	if state == "" {
-		state = opv1alpha1.JobStateSucceeded
+	p.provisionStatusCalls++
+	var state opv1alpha1.JobState
+	var outputs map[string]any
+	if p.lastCreateAllowed {
+		state, outputs = p.provisionState, p.outputs
+		if state == "" {
+			state = opv1alpha1.JobStateSucceeded
+		}
+	} else {
+		state, outputs = p.recoveryState, p.recoveryOutputs
+		if state == "" {
+			state = opv1alpha1.JobStateSucceeded
+		}
 	}
 	return provisioning.ProvisionStatusWithExtraVars{
 		ProvisionStatus: provisioning.ProvisionStatus{JobID: jobID, State: state},
-		ExtraVars:       p.outputs,
+		ExtraVars:       outputs,
 	}, nil
 }
 
@@ -102,10 +145,14 @@ var _ = Describe("NICo BareMetalInstance lifecycle", func() {
 	var req ctrl.Request
 
 	BeforeEach(func() {
-		provider = &nicoPilotProvider{outputs: map[string]any{
-			"nicoInstanceID": "nico-instance-1", "nicoMachineID": "nico-machine-1", "nicoIPAddress": "10.217.98.2",
-			"nicoVpcID": "nico-vpc-1", "nicoVpcPrefixID": "nico-prefix-1",
-		}, expectedCredentialIDs: []int{41}}
+		provider = &nicoPilotProvider{
+			outputs: map[string]any{
+				"nicoInstanceID": "nico-instance-1", "nicoMachineID": "nico-machine-1", "nicoIPAddress": "10.217.98.2",
+				"nicoVpcID": "nico-vpc-1", "nicoVpcPrefixID": "nico-prefix-1",
+			},
+			recoverFound:          true,
+			expectedCredentialIDs: []int{41},
+		}
 		bmi = &v1alpha1.BareMetalInstance{
 			ObjectMeta: metav1.ObjectMeta{
 				GenerateName: "nico-bmi-pilot-", Namespace: "default",
@@ -174,6 +221,14 @@ var _ = Describe("NICo BareMetalInstance lifecycle", func() {
 		fresh = reconcile() // AAP artifacts
 		Expect(fresh.Status.NicoInstanceID).To(Equal("nico-instance-1"))
 		Expect(fresh.Status.NicoMachineID).To(Equal("nico-machine-1"))
+
+		provider.provisionState = opv1alpha1.JobStateFailed
+		provider.outputs = map[string]any{"nicoCreateOutcome": "Uncertain"}
+		statusCalls := provider.provisionStatusCalls
+		fresh = reconcile()
+		Expect(fresh.Status.Phase).To(Equal(v1alpha1.BareMetalInstancePhaseReady))
+		Expect(fresh.Status.NicoInstanceID).To(Equal("nico-instance-1"))
+		Expect(provider.provisionStatusCalls).To(Equal(statusCalls))
 		Expect(fresh.Spec.ExternalHostID).To(Equal("nico-machine-1"))
 		Expect(fresh.Status.Phase).To(Equal(v1alpha1.BareMetalInstancePhaseReady))
 		Expect(fresh.Status.NetworkAttachmentStatuses[0].IPAddress).To(Equal("10.217.98.2"))
@@ -379,7 +434,7 @@ operatingSystems:`, 1)
 		Expect(controllerutil.ContainsFinalizer(fresh, BareMetalInstanceManagementFinalizer)).To(BeTrue())
 	})
 
-	It("retains the finalizer when AAP succeeds without provider identifiers", func() {
+	It("uses a name-based cleanup when AAP succeeds without provider identifiers", func() {
 		provider.outputs = map[string]any{}
 		reconcile()
 		reconcile()
@@ -388,10 +443,13 @@ operatingSystems:`, 1)
 		Expect(fresh.Status.NicoCreateAttempted).To(BeTrue())
 		Expect(provider.launches).To(Equal(1))
 		Expect(k8sClient.Delete(ctx, fresh)).To(Succeed())
+		provider.deprovisionOutputs = map[string]any{
+			"nicoInstanceID": "", "nicoMachineID": "", "nicoCleanupStatus": "Released",
+		}
+		reconcile() // launch the name-based cleanup
 		_, err := reconciler.Reconcile(ctx, req)
-		Expect(err).To(HaveOccurred())
-		Expect(k8sClient.Get(ctx, req.NamespacedName, fresh)).To(Succeed())
-		Expect(controllerutil.ContainsFinalizer(fresh, BareMetalInstanceManagementFinalizer)).To(BeTrue())
+		Expect(err).NotTo(HaveOccurred())
+		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, req.NamespacedName, fresh))).To(BeTrue())
 	})
 
 	DescribeTable("rejects a DiskImage without an approved NICo Operating System before creating",
@@ -503,42 +561,48 @@ operatingSystems:`, 1)
 			}
 		})
 
-		createAndFail := func() *v1alpha1.BareMetalInstance {
-			reconcile() // finalizer
-			reconcile() // create intent and AAP launch
-			fresh := reconcile()
-			Expect(fresh.Status.Phase).To(Equal(v1alpha1.BareMetalInstancePhaseFailed))
-			Expect(provider.launches).To(Equal(1))
+		createAndLaunchRecovery := func() *v1alpha1.BareMetalInstance {
+			reconcile()          // finalizer
+			reconcile()          // create intent and AAP launch
+			fresh := reconcile() // record the failed create and launch recovery
+			Expect(fresh.Status.Phase).To(Equal(v1alpha1.BareMetalInstancePhaseProgressing))
+			Expect(provider.launches).To(Equal(2))
+			Expect(provider.lastCreateAllowed).To(BeFalse())
 			return fresh
 		}
 
-		It("releases the BMI without NICo cleanup when nothing was created", func() {
+		It("authorizes a fresh create after recovery confirms nothing was created", func() {
 			provider.outputs = map[string]any{
 				"nicoCreateOutcome": "NotCreated",
 				"nicoFailureReason": "NICo Operating System nico-centos-os not found",
 			}
-			fresh := createAndFail()
-			Expect(fresh.Status.NicoCreateOutcome).To(Equal("NotCreated"))
-			condition := apimeta.FindStatusCondition(fresh.Status.Conditions, string(v1alpha1.HostConditionProvisionTemplateComplete))
-			Expect(condition).NotTo(BeNil())
-			Expect(condition.Message).To(ContainSubstring("NICo Operating System nico-centos-os not found"))
+			provider.recoveryState = opv1alpha1.JobStateFailed
+			provider.recoveryOutputs = map[string]any{"nicoCreateOutcome": "NotCreated"}
 
-			Expect(k8sClient.Delete(ctx, fresh)).To(Succeed())
-			_, err := reconciler.Reconcile(ctx, req)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(k8sClient.Get(ctx, req.NamespacedName, &v1alpha1.BareMetalInstance{})).ToNot(Succeed())
-			Expect(deprovisionLaunches).To(BeZero())
+			createAndLaunchRecovery()
+			fresh := reconcile() // reset the one-create marker
+			Expect(fresh.Status.NicoCreateAttempted).To(BeFalse())
+			fresh = reconcile() // durable marker, then a fresh authorized create
+			Expect(fresh.Status.NicoCreateAttempted).To(BeTrue())
+			Expect(provider.launches).To(Equal(3))
+			Expect(provider.lastCreateAllowed).To(BeTrue())
 		})
 
-		It("saves the created Instance and releases it through NICo on delete", func() {
+		It("adopts a created Instance and releases it through NICo on delete", func() {
 			provider.outputs = map[string]any{
 				"nicoCreateOutcome": "Created",
 				"nicoInstanceID":    "nico-instance-1",
 				"nicoMachineID":     "nico-machine-1",
 				"nicoFailureReason": "Instance nico-instance-1 did not reach Ready before timeout",
 			}
-			fresh := createAndFail()
-			Expect(fresh.Status.NicoCreateOutcome).To(Equal("Created"))
+			provider.recoveryState = opv1alpha1.JobStateSucceeded
+			provider.recoveryOutputs = map[string]any{
+				"nicoInstanceID": "nico-instance-1", "nicoMachineID": "nico-machine-1",
+				"nicoIPAddress": "10.217.98.2", "nicoVpcID": "nico-vpc-1", "nicoVpcPrefixID": "nico-prefix-1",
+			}
+			createAndLaunchRecovery()
+			fresh := reconcile()
+			Expect(fresh.Status.Phase).To(Equal(v1alpha1.BareMetalInstancePhaseReady))
 			Expect(fresh.Status.NicoInstanceID).To(Equal("nico-instance-1"))
 			Expect(fresh.Status.NicoMachineID).To(Equal("nico-machine-1"))
 
@@ -550,18 +614,25 @@ operatingSystems:`, 1)
 			Expect(k8sClient.Get(ctx, req.NamespacedName, &v1alpha1.BareMetalInstance{})).ToNot(Succeed())
 		})
 
-		It("releases a created Instance that never got a Machine", func() {
+		It("releases an adopted Instance that never got a Machine", func() {
 			provider.outputs = map[string]any{
 				"nicoCreateOutcome": "Created",
 				"nicoInstanceID":    "nico-instance-1",
 				"nicoFailureReason": "Instance nico-instance-1 did not reach Ready before timeout",
+			}
+			provider.recoveryState = opv1alpha1.JobStateSucceeded
+			provider.recoveryOutputs = map[string]any{
+				"nicoInstanceID": "nico-instance-1", "nicoMachineID": "",
+				"nicoIPAddress": "10.217.98.2", "nicoVpcID": "nico-vpc-1", "nicoVpcPrefixID": "nico-prefix-1",
 			}
 			provider.deprovisionOutputs = map[string]any{
 				"nicoInstanceID":    "nico-instance-1",
 				"nicoMachineID":     "",
 				"nicoCleanupStatus": "Released",
 			}
-			fresh := createAndFail()
+			createAndLaunchRecovery()
+			fresh := reconcile()
+			Expect(fresh.Status.Phase).To(Equal(v1alpha1.BareMetalInstancePhaseFailed))
 			Expect(fresh.Status.NicoInstanceID).To(Equal("nico-instance-1"))
 			Expect(fresh.Status.NicoMachineID).To(BeEmpty())
 
@@ -573,37 +644,101 @@ operatingSystems:`, 1)
 			Expect(k8sClient.Get(ctx, req.NamespacedName, &v1alpha1.BareMetalInstance{})).ToNot(Succeed())
 		})
 
-		It("keeps reported IDs from an uncertain outcome and releases them through NICo", func() {
+		It("keeps retrying recovery without authorizing a create when the outcome is uncertain", func() {
 			provider.outputs = map[string]any{
 				"nicoCreateOutcome": "Uncertain",
 				"nicoInstanceID":    "nico-instance-1",
 				"nicoMachineID":     "nico-machine-1",
 			}
-			fresh := createAndFail()
-			Expect(fresh.Status.NicoCreateOutcome).To(Equal("Uncertain"))
-			Expect(fresh.Status.NicoInstanceID).To(Equal("nico-instance-1"))
-			Expect(fresh.Status.NicoMachineID).To(Equal("nico-machine-1"))
-
-			Expect(k8sClient.Delete(ctx, fresh)).To(Succeed())
-			reconcile() // launch deprovision with the reported IDs
-			Expect(deprovisionLaunches).To(Equal(1))
-			_, err := reconciler.Reconcile(ctx, req)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(k8sClient.Get(ctx, req.NamespacedName, &v1alpha1.BareMetalInstance{})).ToNot(Succeed())
+			provider.recoveryState = opv1alpha1.JobStateFailed
+			provider.recoveryOutputs = map[string]any{}
+			createAndLaunchRecovery()
+			fresh := reconcile()
+			Expect(fresh.Status.NicoCreateAttempted).To(BeTrue())
+			Expect(provider.launches).To(Equal(3))
+			Expect(provider.lastCreateAllowed).To(BeFalse())
 		})
 
-		It("keeps the finalizer when the job reports no outcome", func() {
-			provider.provisionState = opv1alpha1.JobStateCanceled
-			provider.outputs = map[string]any{}
-			fresh := createAndFail()
-			Expect(fresh.Status.NicoCreateOutcome).To(Equal("Uncertain"))
+		It("caps uncertain create recovery jobs", func() {
+			provider.outputs = map[string]any{"nicoCreateOutcome": "Uncertain"}
+			provider.recoveryState = opv1alpha1.JobStateFailed
+			provider.recoveryOutputs = map[string]any{}
 
-			Expect(k8sClient.Delete(ctx, fresh)).To(Succeed())
+			createAndLaunchRecovery() // create plus first recovery
+			reconcile()               // second recovery
+			reconcile()               // third recovery
+			fresh := reconcile()      // recovery limit reached
+
+			Expect(fresh.Status.Phase).To(Equal(v1alpha1.BareMetalInstancePhaseFailed))
+			Expect(fresh.Status.NicoCreateAttempted).To(BeTrue())
+			Expect(provider.launches).To(Equal(4))
+			Expect(provider.lastCreateAllowed).To(BeFalse())
+		})
+
+		It("recovers an accepted create job when the launch response is lost", func() {
+			provider.triggerError = errors.New("connection lost after AAP accepted the job")
+
+			reconcile() // finalizer
 			_, err := reconciler.Reconcile(ctx, req)
-			Expect(err).To(MatchError(ContainSubstring("without a provider Instance ID")))
+			Expect(err).To(MatchError(ContainSubstring("connection lost")))
+			fresh := &v1alpha1.BareMetalInstance{}
 			Expect(k8sClient.Get(ctx, req.NamespacedName, fresh)).To(Succeed())
-			Expect(controllerutil.ContainsFinalizer(fresh, BareMetalInstanceManagementFinalizer)).To(BeTrue())
-			Expect(deprovisionLaunches).To(BeZero())
+			Expect(fresh.Status.NicoCreateAttempted).To(BeTrue())
+			Expect(fresh.Status.ProvisioningJobs).To(BeEmpty())
+			Expect(fresh.Annotations).To(HaveKey(nicoProviderJobLaunchClaimAnnotation))
+
+			fresh = reconcile()
+			Expect(fresh.Status.ProvisioningJobs).To(HaveLen(1))
+			Expect(fresh.Status.ProvisioningJobs[0].JobID).To(Equal("recovered-nico-create"))
+			Expect(fresh.Status.ProvisioningJobs[0].Target).To(BeEmpty())
+			Expect(fresh.Annotations).NotTo(HaveKey(nicoProviderJobLaunchClaimAnnotation))
+			Expect(provider.launches).To(Equal(1))
+		})
+
+		It("preserves the recovery target for a recovered job", func() {
+			provider.outputs = map[string]any{"nicoCreateOutcome": "Uncertain"}
+			provider.recoveryState = opv1alpha1.JobStateFailed
+			provider.recoveryOutputs = map[string]any{}
+
+			createAndLaunchRecovery()
+			provider.triggerError = errors.New("connection lost after recovery launch")
+			_, err := reconciler.Reconcile(ctx, req)
+			Expect(err).To(MatchError(ContainSubstring("connection lost after recovery launch")))
+			fresh := &v1alpha1.BareMetalInstance{}
+			Expect(k8sClient.Get(ctx, req.NamespacedName, fresh)).To(Succeed())
+			Expect(fresh.Annotations).To(HaveKey(nicoProviderJobLaunchClaimAnnotation))
+
+			fresh = reconcile()
+			Expect(fresh.Status.ProvisioningJobs).To(HaveLen(3))
+			Expect(fresh.Status.ProvisioningJobs[2].JobID).To(Equal("recovered-nico-create"))
+			Expect(fresh.Status.ProvisioningJobs[2].Target).To(Equal("nico-recovery"))
+			Expect(fresh.Annotations).NotTo(HaveKey(nicoProviderJobLaunchClaimAnnotation))
+			Expect(provider.launches).To(Equal(3))
+		})
+
+		It("replaces an expired unmatched claim before launching recovery", func() {
+			provider.recoverFound = false
+			provider.triggerError = errors.New("connection lost before AAP accepted the job")
+
+			reconcile() // finalizer
+			_, err := reconciler.Reconcile(ctx, req)
+			Expect(err).To(MatchError(ContainSubstring("connection lost before AAP accepted the job")))
+			fresh := &v1alpha1.BareMetalInstance{}
+			Expect(k8sClient.Get(ctx, req.NamespacedName, fresh)).To(Succeed())
+			claim := &nicoProviderJobLaunchClaim{}
+			Expect(json.Unmarshal([]byte(fresh.Annotations[nicoProviderJobLaunchClaimAnnotation]), claim)).To(Succeed())
+			claim.ClaimedAt = metav1.NewTime(time.Now().Add(-3 * time.Minute))
+			encodedClaim, err := json.Marshal(claim)
+			Expect(err).NotTo(HaveOccurred())
+			fresh.Annotations[nicoProviderJobLaunchClaimAnnotation] = string(encodedClaim)
+			Expect(k8sClient.Update(ctx, fresh)).To(Succeed())
+
+			fresh = reconcile()
+			Expect(fresh.Status.ProvisioningJobs).To(HaveLen(1))
+			Expect(fresh.Status.ProvisioningJobs[0].Target).To(Equal("nico-recovery"))
+			Expect(fresh.Annotations).NotTo(HaveKey(nicoProviderJobLaunchClaimAnnotation))
+			Expect(provider.launches).To(Equal(2))
+			Expect(provider.lastCreateAllowed).To(BeFalse())
 		})
 
 		It("releases a BMI deleted while a create job that never reached NICo was running", func() {
@@ -615,10 +750,15 @@ operatingSystems:`, 1)
 			Expect(k8sClient.Delete(ctx, fresh)).To(Succeed())
 			provider.provisionState = opv1alpha1.JobStateFailed
 			provider.outputs = map[string]any{"nicoCreateOutcome": "NotCreated"}
+			provider.deprovisionOutputs = map[string]any{
+				"nicoInstanceID": "", "nicoMachineID": "", "nicoCleanupStatus": "Released",
+			}
 			_, err := reconciler.Reconcile(ctx, req)
 			Expect(err).NotTo(HaveOccurred())
+			Expect(deprovisionLaunches).To(Equal(1))
+			_, err = reconciler.Reconcile(ctx, req)
+			Expect(err).NotTo(HaveOccurred())
 			Expect(k8sClient.Get(ctx, req.NamespacedName, &v1alpha1.BareMetalInstance{})).ToNot(Succeed())
-			Expect(deprovisionLaunches).To(BeZero())
 		})
 	})
 

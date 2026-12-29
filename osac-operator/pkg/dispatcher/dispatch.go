@@ -50,6 +50,10 @@ type DispatchTarget struct {
 type DispatchPlan struct {
 	// Targets lists the managers to dispatch to, in order.
 	Targets []DispatchTarget
+
+	// FNNMember handles bare-metal prefixes when Subnet sequencing omits
+	// the Kubernetes target. The fabric manager still owns the VirtualNetwork.
+	FNNMember *networkmanager.Manager
 }
 
 // HasRole reports whether the plan includes a target with the given role.

@@ -115,6 +115,40 @@ by the unified design. Manually created external resources and tenant-shared
 default networking persist when a workload is deleted. Follow the full design's
 reverse-reference guards when deleting shared resources or replacing NetworkClass.
 
+## NICo FNN shared-network implementation status
+
+The Netris + NICo + CUDN EVPN profile extends the pluggable-manager contract
+with an optional FNN member. Netris owns the VirtualNetwork and the first
+eligible CUDN Subnet. The operator automatically assigns new bare-metal
+prefixes to the FNN member. NICo creates a VPC representation for the same
+tenant network and enforce the Netris L3 VNI and `0:<VNI>` route targets. When
+an existing NetworkClass gains an FNN member, VirtualNetwork desired-config
+hashing includes that member so the network reprovisions and saves the VNI before
+its first NICo Subnet. NICo VPC identity accepts the pre-label legacy owner state,
+but a present owner label must match the reconciling resource. Failed Subnet
+reconciliation validates subnet containment and overlap before VPC creation and
+cleans up only an empty VPC owned by that Subnet. The installer does not create
+the NICo AAP credential; administrators must provision it and associate it with
+the NICo network and BMaaS templates as documented by the installer profile.
+The NICo Site must reserve the Netris VNI range in an explicit-request pool
+(`auto_assign = false`; `vpc-vni` for internal profiles and
+`external-vpc-vni` for external profiles). NICo VPC route-target overrides
+merge the literal Netris target with the named routing profile's existing
+imports and exports, and validation requires exactly one matching literal
+target while preserving additional shared targets. Each NICo bare-metal host
+has one DPU. Instance creation sends one physical interface with the VPC
+prefix ID. NICo selects the device on the allocated host.
+NICo BMaaS keeps the create POST single-authorized, but a failed or canceled
+create job is rerun without authorization to adopt an existing Instance or prove
+absence; only confirmed absence authorizes a fresh POST. Cleanup without a
+saved Instance ID discovers the Instance by its BMI-owned name and label. NICo
+polling retries transient connection and server failures until its deadline, and
+Subnet deletion keeps the empty NICo VPC while an active sibling may still
+need a NICo prefix. VirtualNetwork provisioning persists a short-lived
+launch claim and correlates the AAP job by a stable launch ID, so an operator
+restart after AAP accepts a job recovers that job instead of launching a second
+fabric create.
+
 ## AgentlessNet ExternalIP implementation status
 
 The OSAC-6307 AgentlessNet v1 implementation supplies the resolved ExternalIP

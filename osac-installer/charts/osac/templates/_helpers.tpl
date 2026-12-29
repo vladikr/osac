@@ -264,6 +264,7 @@ its two instance-group manifests.
 {{- define "osac.netrisConfig" -}}
 {{- $netris := .netris | default dict -}}
 {{- $creds := $netris.credentials | default dict -}}
+{{- $requireNicoFNN := eq (.fnnMember | default "") "nico" -}}
 {{- $validateCerts := true -}}
 {{- if hasKey $netris "validateCerts" -}}
 {{- $validateCerts = $netris.validateCerts -}}
@@ -275,6 +276,7 @@ its two instance-group manifests.
   "NETRIS_SITE_ID" ($netris.siteId | default "" | toString)
   "NETRIS_TENANT_ID" ($netris.tenantId | default "" | toString)
   "NETRIS_TENANT_NAME" ($netris.tenantName | default "")
+  "NETRIS_REQUIRE_NICO_FNN" ($requireNicoFNN | toString)
 -}}
 {{- if .cluster -}}
 {{- $_ := set $derived "NETWORK_CLASS" "netris" -}}
@@ -346,10 +348,10 @@ facade vs low-level surface mismatches).
 {{- if not $netExpertAap -}}
 {{- if $netrisEnabled -}}
 {{- $creds := $netris.credentials | default dict -}}
-{{- $derived := include "osac.netrisConfig" (dict "netris" $netris "cluster" true) | fromYaml -}}
+{{- $derived := include "osac.netrisConfig" (dict "netris" $netris "cluster" true "fnnMember" $networking.fnnMember) | fromYaml -}}
 {{/* Match the AAP chart: facade values win unless expertOverrides.aap is enabled. */}}
 {{- $cfCfg = merge $derived $cfCfg -}}
-{{- $nfDerived := include "osac.netrisConfig" (dict "netris" $netris "cluster" false) | fromYaml -}}
+{{- $nfDerived := include "osac.netrisConfig" (dict "netris" $netris "cluster" false "fnnMember" $networking.fnnMember) | fromYaml -}}
 {{- $nfCfg = merge $nfDerived $nfCfg -}}
 {{- if $creds.password }}
 {{- $cfSec = merge (dict "NETRIS_PASSWORD" $creds.password) $cfSec -}}
@@ -369,6 +371,7 @@ facade vs low-level surface mismatches).
   "NETRIS_SITE_ID"
   "NETRIS_TENANT_ID"
   "NETRIS_TENANT_NAME"
+  "NETRIS_REQUIRE_NICO_FNN"
 -}}
 {{- range $netrisConfigFields }}
   {{- $cfVal := index $cfCfg . | default "" | toString -}}
@@ -386,6 +389,7 @@ facade vs low-level surface mismatches).
 {{- if $netExpertNetworkClass -}}
 {{- $networkClass = .Values.networkClass | default dict -}}
 {{- end }}
+{{- $fnnMember := $networkClass.fnnMember | default "" -}}
 {{- $fabricManager := $networkClass.fabricManager | default "" -}}
 {{- $k8sManager := $networkClass.k8sManager | default "" -}}
 {{- if $networkClass.enabled -}}
@@ -398,6 +402,7 @@ facade vs low-level surface mismatches).
 {{- $nm := .Values.operator.networkManagers | default dict -}}
 {{- $networkManagersEnabled := $nm.enabled | default false -}}
 {{- $fabricManagers := $nm.fabricManagers | default dict -}}
+{{- $fnnMembers := $nm.fnnMembers | default dict -}}
 {{- $k8sManagers := $nm.k8sManagers | default dict -}}
 {{- if and (not $netExpertNetworkManagers) (or $netrisEnabled $agentlessEnabled $cudnEnabled (eq $networking.fabricManager "nico")) (not $networkManagersEnabled) }}
   {{- fail "global.networking requires operator.networkManagers.enabled=true" }}
@@ -485,4 +490,10 @@ facade vs low-level surface mismatches).
 {{- if not (regexMatch "^([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$" ($syncInterval | toString)) }}
   {{- fail (printf "operator.networkManagers.capabilitiesSyncInterval must be a valid Go duration (got %q)" $syncInterval) }}
 {{- end }}
+{{- if and $networkClass.enabled $fnnMember -}}
+{{- $mgr := index $fnnMembers $fnnMember | default dict -}}
+{{- if not ($mgr.enabled | default false) -}}
+  {{- fail (printf "networkClass.fnnMember=%q requires operator.networkManagers.fnnMembers.%s.enabled=true" $fnnMember $fnnMember) }}
+{{- end -}}
+{{- end -}}
 {{- end -}}

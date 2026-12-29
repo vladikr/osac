@@ -541,6 +541,50 @@ var _ = Describe("AAPProvider", func() {
 			})
 		})
 
+		Context("when a failed job publishes its failure reason", func() {
+			BeforeEach(func() {
+				aapClient.getJobFunc = func(ctx context.Context, jobID string) (*aap.Job, error) {
+					return &aap.Job{
+						ID:              789,
+						Status:          "failed",
+						Started:         time.Date(2024, 1, 1, 12, 0, 0, 0, time.UTC),
+						Finished:        time.Date(2024, 1, 1, 12, 1, 0, 0, time.UTC),
+						ResultTraceback: "Error: Connection timeout",
+						Artifacts:       []byte(`{"failure_reason": " VirtualNetwork CIDR 10.182.1.0/25 overlaps an existing VirtualNetwork\n"}`),
+					}, nil
+				}
+			})
+
+			It("should prefer the reason over the traceback", func() {
+				instance := &v1alpha1.ComputeInstance{}
+				status, err := provider.GetProvisionStatus(ctx, instance, "789")
+				Expect(err).NotTo(HaveOccurred())
+				Expect(status.State).To(Equal(v1alpha1.JobStateFailed))
+				Expect(status.MessageWithDetails()).To(Equal(
+					"failed: VirtualNetwork CIDR 10.182.1.0/25 overlaps an existing VirtualNetwork"))
+			})
+		})
+
+		Context("when a successful job publishes a failure reason", func() {
+			BeforeEach(func() {
+				aapClient.getJobFunc = func(ctx context.Context, jobID string) (*aap.Job, error) {
+					return &aap.Job{
+						ID:        789,
+						Status:    "successful",
+						Finished:  time.Date(2024, 1, 1, 12, 1, 0, 0, time.UTC),
+						Artifacts: []byte(`{"failure_reason": "stale"}`),
+					}, nil
+				}
+			})
+
+			It("should not report error details", func() {
+				instance := &v1alpha1.ComputeInstance{}
+				status, err := provider.GetProvisionStatus(ctx, instance, "789")
+				Expect(err).NotTo(HaveOccurred())
+				Expect(status.ErrorDetails).To(BeEmpty())
+			})
+		})
+
 		Context("when job has error status", func() {
 			BeforeEach(func() {
 				aapClient.getJobFunc = func(ctx context.Context, jobID string) (*aap.Job, error) {
@@ -618,6 +662,22 @@ var _ = Describe("AAPProvider", func() {
 		Context("when job ID is invalid", func() {
 			BeforeEach(func() {
 				aapClient.getJobFunc = func(ctx context.Context, jobID string) (*aap.Job, error) {
+					return nil, &aap.NotFoundError{Resource: "job " + jobID}
+				}
+			})
+
+			It("treats a removed job as terminal failure", func() {
+				instance := &v1alpha1.ComputeInstance{}
+				status, err := provider.GetProvisionStatus(ctx, instance, "invalid")
+				Expect(err).NotTo(HaveOccurred())
+				Expect(status.State).To(Equal(v1alpha1.JobStateFailed))
+				Expect(status.Message).To(Equal("AAP job was removed"))
+			})
+		})
+
+		Context("when a 404 is not typed as not found", func() {
+			BeforeEach(func() {
+				aapClient.getJobFunc = func(ctx context.Context, jobID string) (*aap.Job, error) {
 					return nil, errors.New("received non-success status code 404: job not found")
 				}
 			})
@@ -688,6 +748,38 @@ var _ = Describe("AAPProvider", func() {
 
 			Expect(err).NotTo(HaveOccurred())
 			Expect(status.InputExtraVars).To(HaveKey("osac_job_vars"))
+			Expect(status.ExtraVars).To(BeNil())
+		})
+
+		It("returns inputs and artifacts from failed jobs", func() {
+			aapClient.getJobFunc = func(_ context.Context, _ string) (*aap.Job, error) {
+				return &aap.Job{
+					Status:    "failed",
+					ExtraVars: `{"osac_job_vars":{"resource":{"metadata":{"uid":"bmi-uid"}}}}`,
+					Artifacts: []byte(`{"nicoCreateOutcome":"Uncertain","nicoFailureReason":"connection lost"}`),
+				}, nil
+			}
+
+			status, err := provider.GetProvisionStatusWithExtraVars(ctx, &v1alpha1.Subnet{}, "789")
+
+			Expect(err).NotTo(HaveOccurred())
+			Expect(status.State).To(Equal(v1alpha1.JobStateFailed))
+			Expect(status.InputExtraVars).To(HaveKey("osac_job_vars"))
+			Expect(status.ExtraVars).To(HaveKeyWithValue("nicoCreateOutcome", "Uncertain"))
+			Expect(status.ExtraVars).To(HaveKeyWithValue("nicoFailureReason", "connection lost"))
+		})
+
+		It("treats a purged job as a terminal failure without artifacts", func() {
+			aapClient.getJobFunc = func(_ context.Context, jobID string) (*aap.Job, error) {
+				return nil, &aap.NotFoundError{Resource: "job " + jobID}
+			}
+
+			status, err := provider.GetProvisionStatusWithExtraVars(ctx, &v1alpha1.Subnet{}, "789")
+
+			Expect(err).NotTo(HaveOccurred())
+			Expect(status.State).To(Equal(v1alpha1.JobStateFailed))
+			Expect(status.Message).To(Equal("AAP job was removed"))
+			Expect(status.InputExtraVars).To(BeNil())
 			Expect(status.ExtraVars).To(BeNil())
 		})
 

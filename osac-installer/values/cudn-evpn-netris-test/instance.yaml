@@ -12,10 +12,11 @@ global:
   fulfillmentTrust:
     enabled: false
   networking:
-    # Netris remains the AAP/fabric backend. The profile's expert NetworkClass
-    # below additionally selects cudn_evpn as the Kubernetes manager.
+    # Netris remains the AAP/fabric backend. The shared NetworkClass requires
+    # NICo FNN and CUDN EVPN together.
     fabricManager: "netris"
-    k8sManager: ""
+    fnnMember: "nico"
+    k8sManager: "cudn_evpn"
     netris:
       controllerUrl: "https://redhat-ctl.netris.io"
       validateCerts: false
@@ -67,6 +68,12 @@ operator:
       netris:
         enabled: true
         description: "Netris SDN fabric manager"
+        capabilities:
+        - ipv4
+    fnnMembers:
+      nico:
+        enabled: true
+        description: "NICo FNN third-party BGP EVPN VTEP manager"
         capabilities:
         - ipv4
     k8sManagers:
@@ -190,8 +197,9 @@ aap:
       config: {}
 
 # --- EVPN NetworkClass selection ---
-# The two manager names must match the operator registrations above. This is
-# the only profile that selects cudn_evpn; normal profiles retain their values.
+# The three manager names must match the operator registrations above. This is
+# the only profile that selects NICo FNN and CUDN EVPN; normal profiles retain
+# their values.
 networkClass:
   enabled: true
   title: "CUDN EVPN with Netris"
@@ -200,6 +208,7 @@ networkClass:
     physical fabric manager.
   k8sManager: "cudn_evpn"
   fabricManager: "netris"
+  fnnMember: "nico"
   isDefault: true
 
 # --- Validation ---
